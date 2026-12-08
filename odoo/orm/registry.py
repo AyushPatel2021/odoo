@@ -732,14 +732,34 @@ class Registry(Mapping[str, type["BaseModel"]]):
         """ Return the trigger tree to traverse when ``fields`` have been modified.
         The function ``select`` is called on every field to determine which fields
         should be kept in the tree nodes.  This enables to discard some unnecessary
-        fields from the tree nodes.
+        fields from the tree nodes.  The returned tree is shared, do not modify it.
         """
-        trees = [
-            self.get_field_trigger_tree(field)
-            for field in fields
-            if field in self._field_triggers
-        ]
-        return TriggerTree.merge(trees, select)
+        key = tuple(fields)
+        try:
+            trees, candidates, memo = self._trigger_tree_memo[key]
+        except KeyError:
+            trees = [
+                self.get_field_trigger_tree(field)
+                for field in key
+                if field in self._field_triggers
+            ]
+            candidates = tuple(OrderedSet(
+                field
+                for tree in trees
+                for subtree in tree.depth_first()
+                for field in subtree.root
+            ))
+            memo = {}
+            self._trigger_tree_memo[key] = trees, candidates, memo
+
+        # the merged tree only depends on what ``select`` returns on the fields
+        # of the trees, so it is computed once per combination of those values
+        selected = tuple(map(select, candidates))
+        try:
+            return memo[selected]
+        except KeyError:
+            tree = memo[selected] = TriggerTree.merge(trees, select)
+            return tree
 
     def get_dependent_fields(self, field: Field) -> Iterator[Field]:
         """ Return an iterable on the fields that depend on ``field``. """
@@ -766,6 +786,13 @@ class Registry(Mapping[str, type["BaseModel"]]):
     @functools.cached_property
     def _field_trigger_trees(self) -> dict[Field, TriggerTree]:
         return {}
+
+    @functools.cached_property
+    def _trigger_tree_memo(self) -> LRU:
+        """ Memo of :meth:`get_trigger_tree`, ``{fields: (trees, candidates, merged)}``
+        where ``merged`` maps the values of ``select`` on ``candidates`` to the result.
+        """
+        return LRU(1024)
 
     def get_field_trigger_tree(self, field: Field) -> TriggerTree:
         """ Return the trigger tree of a field by computing it from the transitive
